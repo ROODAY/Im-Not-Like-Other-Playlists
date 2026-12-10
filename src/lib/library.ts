@@ -144,6 +144,7 @@ export const fetchPlaylists = async (userId: string): Promise<PlaylistSummary[]>
 // Only request the fields we use: much smaller responses for big playlists.
 const ITEM_FIELDS = [
   'total',
+  'offset',
   'items(is_local,' +
     'item(type,id,uri,name,is_local,external_ids(isrc),external_urls(spotify),' +
     'artists(name,external_urls(spotify)),album(name,external_urls(spotify),images),' +

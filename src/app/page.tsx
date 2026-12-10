@@ -234,7 +234,9 @@ export default function Home() {
   return (
     <Box sx={{ minHeight: '100vh', display: 'flex', flexDirection: 'column' }}>
       <AppBar position="sticky" elevation={0} sx={{ bgcolor: '#000', borderBottom: '1px solid #282828' }}>
-        <Toolbar sx={{ gap: 2 }}>
+        <Toolbar sx={{ gap: 1.5 }}>
+          {/* eslint-disable-next-line @next/next/no-img-element -- static SVG, images are unoptimized in the static export */}
+          <img src={`${process.env.BASE_PATH ?? ''}/logo.svg`} alt="" width={32} height={32} />
           <Typography variant="h6" component="div" sx={{ fontWeight: 800, flexGrow: 1 }} noWrap>
             I&apos;m Not Like Other Playlists!
           </Typography>

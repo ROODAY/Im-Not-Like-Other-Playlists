@@ -4,6 +4,7 @@ export const SCOPES = ['playlist-read-private', 'playlist-read-collaborative'];
 
 const MAX_CONCURRENT_REQUESTS = 6;
 const MAX_RATE_LIMIT_RETRIES = 4;
+const MAX_WRONG_PAGE_RETRIES = 2;
 
 const CLIENT_ID_KEY = 'inlop:clientId';
 export const DEFAULT_CLIENT_ID = process.env.SPOTIFY_CLIENT_ID || '';
@@ -36,7 +37,8 @@ export const setCustomClientId = (clientId: string | null) => {
 /** Fetch wrapper that waits out short-term rate limits (429 without a quota reason). */
 const fetchWithRetry = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
   for (let attempt = 0; ; attempt++) {
-    const res = await fetch(input, init);
+    // Never reuse an HTTP-cached API response: pages must match the URL we asked for.
+    const res = await fetch(input, { ...init, cache: 'no-store' });
     if (res.status !== 429 || attempt >= MAX_RATE_LIMIT_RETRIES) return res;
 
     // A 429 with reason QUOTA_EXCEEDED must not be retried automatically.
@@ -101,6 +103,20 @@ export interface Page<T> {
 }
 
 /**
+ * GET one page and check it really starts at the requested offset. A page served
+ * for the wrong offset would silently drop or duplicate items, so retry it.
+ */
+const getPage = async <T,>(path: string, offset: number): Promise<Page<T>> => {
+  for (let attempt = 0; ; attempt++) {
+    const page = await apiGet<Page<T>>(path);
+    if (typeof page.offset !== 'number' || page.offset === offset) return page;
+    if (attempt >= MAX_WRONG_PAGE_RETRIES) {
+      throw new Error(`Spotify returned the wrong page (asked for offset ${offset}, got ${page.offset}). Please try again.`);
+    }
+  }
+};
+
+/**
  * Fetch every page of a paginated endpoint. The first page tells us the total,
  * then the remaining pages are requested in parallel (bounded by the semaphore).
  */
@@ -109,7 +125,7 @@ export const getAllPages = async <T,>(
   pageSize: number,
   onProgress?: (loaded: number, total: number) => void,
 ): Promise<T[]> => {
-  const first = await apiGet<Page<T>>(buildPath(0));
+  const first = await getPage<T>(buildPath(0), 0);
   const total = first.total;
   let loaded = first.items.length;
   onProgress?.(loaded, total);
@@ -118,7 +134,7 @@ export const getAllPages = async <T,>(
   for (let offset = pageSize; offset < total; offset += pageSize) offsets.push(offset);
 
   const rest = await Promise.all(offsets.map(async offset => {
-    const page = await apiGet<Page<T>>(buildPath(offset));
+    const page = await getPage<T>(buildPath(offset), offset);
     loaded += page.items.length;
     onProgress?.(loaded, total);
     return page.items;
