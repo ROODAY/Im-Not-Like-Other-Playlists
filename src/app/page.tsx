@@ -1,296 +1,386 @@
 'use client';
 
-import Image from 'next/image'
-import styles from './page.module.css'
-import { Playlist, PlaylistedTrack, SpotifyApi, Track, UserProfile } from '@spotify/web-api-ts-sdk';
-import { useEffect, useState } from 'react';
-import Fuse, { FuseResult } from 'fuse.js'
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import Alert from '@mui/material/Alert';
+import AppBar from '@mui/material/AppBar';
+import Avatar from '@mui/material/Avatar';
+import Box from '@mui/material/Box';
+import Button from '@mui/material/Button';
+import CircularProgress from '@mui/material/CircularProgress';
+import Container from '@mui/material/Container';
+import IconButton from '@mui/material/IconButton';
+import LinearProgress from '@mui/material/LinearProgress';
+import Link from '@mui/material/Link';
+import Menu from '@mui/material/Menu';
+import MenuItem from '@mui/material/MenuItem';
+import Paper from '@mui/material/Paper';
+import Stack from '@mui/material/Stack';
+import Step from '@mui/material/Step';
+import StepButton from '@mui/material/StepButton';
+import Stepper from '@mui/material/Stepper';
+import Toolbar from '@mui/material/Toolbar';
+import Typography from '@mui/material/Typography';
+import RefreshIcon from '@mui/icons-material/Refresh';
+import { getSdk, hasSession } from '@/lib/spotify';
+import {
+  PlaylistSummary, UserSummary, clearCache, fetchCurrentUser, fetchPlaylists, getCachedPlaylists, getPlaylistTracks,
+} from '@/lib/library';
+import { PlaylistWithTracks } from '@/lib/compare';
+import PlaylistPicker from '@/components/PlaylistPicker';
+import Results from '@/components/Results';
+import ClientIdSettings from '@/components/ClientIdSettings';
+import { SpotifyAttribution } from '@/components/spotify';
 
-// Choose one of the following:
-const sdk = SpotifyApi.withUserAuthorization(process.env.SPOTIFY_CLIENT_ID || "", process.env.REDIRECT_TARGET || "", ["playlist-read-private", "playlist-read-collaborative"]);
+type AuthState = 'checking' | 'anonymous' | 'ready';
 
-/* stuff to do
-- pass full playlist object through to comparison so that we can pull name as needed
-- display result cleanly
-- clean up code
-*/
+type RunState =
+  | { status: 'idle' }
+  | { status: 'loading'; done: number; total: number; fromCache: number; current: string; tracksLoaded: number }
+  | { status: 'done'; target: PlaylistWithTracks; others: PlaylistWithTracks[]; unavailable: PlaylistSummary[] }
+  | { status: 'error'; message: string };
 
-type ResultModalProps = {
-  show: boolean;
-  children?: React.ReactNode
-}
+const selectionKey = (userId: string) => `inlop:selection:${userId}`;
 
-const ResultModal: React.FC<ResultModalProps> = ({ show, children }) => {
+const errorMessage = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
-  if (!show) return null;
-
+function Footer() {
   return (
-    <div className={styles.modal}>
-      <div className={styles.modalContent}>
-        {children}
-      </div>
-    </div>
-  )
+    <Box component="footer" sx={{ py: 4, mt: 'auto' }}>
+      <Container maxWidth="lg">
+        <Stack direction={{ xs: 'column', sm: 'row' }} spacing={1} sx={{ alignItems: 'center', justifyContent: 'space-between' }}>
+          <Typography variant="caption" color="text.secondary">
+            Not affiliated with or endorsed by Spotify. Your library data is only stored in this browser.{' '}
+            <Link href="https://github.com/ROODAY/Im-Not-Like-Other-Playlists" target="_blank" rel="noopener noreferrer" color="inherit">
+              Source on GitHub
+            </Link>
+          </Typography>
+          <SpotifyAttribution />
+        </Stack>
+      </Container>
+    </Box>
+  );
 }
 
-type ResultValue = {
-  track: PlaylistedTrack,
-  playlists: Playlist[]
+function LoginScreen({ error }: { error?: string }) {
+  return (
+    <Container maxWidth="sm" sx={{ py: { xs: 8, md: 14 }, textAlign: 'center' }}>
+      <Typography variant="h3" component="h1" sx={{ fontWeight: 800, mb: 2 }}>
+        I&apos;m Not Like Other Playlists!
+      </Typography>
+      <Typography color="text.secondary" sx={{ mb: 4 }}>
+        Pick a playlist and see which of its songs are already in your other playlists, or repeated in the
+        playlist itself, so every playlist stays unique.
+      </Typography>
+      {error && <Alert severity="error" sx={{ mb: 3, textAlign: 'left' }}>{error}</Alert>}
+      <Button
+        variant="contained"
+        color="secondary"
+        size="large"
+        onClick={() => { void getSdk().authenticate(); }}
+        sx={{ px: 4, py: 1.5 }}
+      >
+        Log in with Spotify
+      </Button>
+      <Typography variant="body2" color="text.secondary" sx={{ mt: 3 }}>
+        Read-only access to your playlists. Nothing is changed in your Spotify account.
+      </Typography>
+      <ClientIdSettings />
+    </Container>
+  );
 }
-interface ResultMap {
-  [key: string]: ResultValue | undefined
-}
-
-type Phase = "target" | "check" | "run";
 
 export default function Home() {
+  const [auth, setAuth] = useState<AuthState>('checking');
+  const [authError, setAuthError] = useState<string>();
+  const [user, setUser] = useState<UserSummary>();
+  const [playlists, setPlaylists] = useState<PlaylistSummary[]>([]);
+  const [refreshing, setRefreshing] = useState(false);
+  const [loadError, setLoadError] = useState<string>();
 
-  const [user, setUser] = useState<UserProfile | undefined>(undefined);
-  const [playlists, setPlaylists] = useState<Playlist[]>([]);
-  const [filteredPlaylists, setFilteredPlaylists] = useState<Playlist[]>([]);
-  const [filterText, setFilterText] = useState("");
+  const [step, setStep] = useState(0);
+  const [targetId, setTargetId] = useState<string>();
+  const [checkIds, setCheckIds] = useState<Set<string>>(new Set());
+  const [run, setRun] = useState<RunState>({ status: 'idle' });
+  const [menuAnchor, setMenuAnchor] = useState<HTMLElement | null>(null);
 
-  const [targetPlaylist, setTargetPlaylist] = useState<Playlist | undefined>(undefined);
-  const [playlistsToCheck, setPlaylistsToCheck] = useState<Playlist[]>([]);
+  const byId = useMemo(() => new Map(playlists.map(p => [p.id, p])), [playlists]);
+  const target = targetId ? byId.get(targetId) : undefined;
+  const checks = useMemo(
+    () => Array.from(checkIds).map(id => byId.get(id)).filter((p): p is PlaylistSummary => !!p && p.id !== targetId),
+    [checkIds, byId, targetId],
+  );
 
+  const refreshPlaylists = useCallback(async (u: UserSummary) => {
+    setRefreshing(true);
+    setLoadError(undefined);
+    try {
+      setPlaylists(await fetchPlaylists(u.id));
+    } catch (e) {
+      setLoadError(`Couldn't load your playlists: ${errorMessage(e)}`);
+    } finally {
+      setRefreshing(false);
+    }
+  }, []);
 
-  const [phase, setPhase] = useState<Phase>("target");
-
-  const [statusMessage, setStatusMessage] = useState("");
-  const [showModal, setShowModal] = useState(false);
-
-  const [results, setResults] = useState<ResultMap>({});
-  const [resultToInspect, setResultToInspect] = useState<ResultValue | undefined>(undefined);
-
-
+  // Sign-in: only touch the SDK when returning from Spotify or holding a token,
+  // so first-time visitors see the landing page instead of an instant redirect.
   useEffect(() => {
-    const test = async () => {
-      const user = await sdk.currentUser.profile()
-      setUser(user);
-
-      const resPlaylists = [];
-      let res = await sdk.playlists.getUsersPlaylists(user.id, 50);
-      resPlaylists.push(...res.items);
-      while (res.next) {
-        res = await sdk.playlists.getUsersPlaylists(user.id, 50, res.offset + res.limit);
-        resPlaylists.push(...res.items);
-      }
-      setPlaylists(resPlaylists);
-    }
-
-    test()
-  }, [])
-
-  useEffect(() => {
-    const search = (term: string): FuseResult<Playlist>[] => {
-      if (!term) {
-        return playlists.map((item, refIndex) => ({
-          item,
-          refIndex,
-          matches: [],
-          score: 0,
-        }))
-      }
-
-      return fuse.search(term);
-    }
-
-
-    const fuse = new Fuse(playlists, { keys: ["name"] });
-    setFilteredPlaylists(search(filterText).map(fuseresult => fuseresult.item))
-  }, [playlists, filterText])
-
-  const handlePlaylistClick = (playlist: Playlist) => {
-    switch (phase) {
-      case "target":
-        setTargetPlaylist(playlist);
-        setPhase("check");
-        break;
-      case "check":
-        if (playlistsToCheck.some(p => p.id === playlist.id)) {
-          setPlaylistsToCheck(playlistsToCheck.filter(p => p.id !== playlist.id));
-        } else {
-          setPlaylistsToCheck([...playlistsToCheck, playlist]);
-        }
-        break;
-      default:
-        alert("How did you get here? You should probably refresh the page...");
-    }
-  }
-
-  const getPlaylistTracks = async (playlistId: string) => {
-    const tracks: PlaylistedTrack[] = [];
-    let res = await sdk.playlists.getPlaylistItems(playlistId, undefined, undefined, 50);
-    tracks.push(...res.items);
-    while (res.next) {
-      res = await sdk.playlists.getPlaylistItems(playlistId, undefined, undefined, 50, 50 + res.offset);
-      tracks.push(...res.items);
-    }
-    return tracks;
-  }
-
-  const comparePlaylists = async () => {
-    if (targetPlaylist === undefined) {
-      alert("No target playlist set!")
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('error')) {
+      setAuthError(params.get('error') === 'access_denied'
+        ? 'Spotify login was cancelled.'
+        : `Spotify login failed: ${params.get('error')}`);
+      window.history.replaceState({}, document.title, window.location.pathname);
+      setAuth('anonymous');
       return;
     }
 
-    if (playlistsToCheck.length === 0) {
-      alert("No playlists to check are set!");
-      return;
-    }
-
-    setPhase("run");
-    setShowModal(true);
-
-    setStatusMessage(`Getting tracks from target playlist: ${targetPlaylist.name}...`)
-    const targetTracks = await getPlaylistTracks(targetPlaylist.id);
-    setStatusMessage(`Got ${targetTracks.length} tracks!`)
-    const results: ResultMap = {}
-    targetTracks.forEach(track => {
-      results[track.track.id] = {
-        track: track,
-        playlists: [targetPlaylist]
+    (async () => {
+      if (!(await hasSession())) {
+        setAuth('anonymous');
+        return;
       }
-    })
-    setStatusMessage("Comparing against playlists to check...")
-    for (const playlist of playlistsToCheck) {
-      setStatusMessage(`Getting tracks for playlist: ${playlist.name}...`);
-      const tracksToCheck = await getPlaylistTracks(playlist.id);
-      setStatusMessage(`Got ${tracksToCheck.length} tracks to check!`)
-      setStatusMessage(`Checking for hits in ${playlist.name}...`);
-      for (const track of tracksToCheck) {
-        if (results[track.track.id] !== undefined) {
-          results[track.track.id]?.playlists.push(playlist);
+      try {
+        const { authenticated } = await getSdk().authenticate();
+        if (!authenticated) return; // redirecting to Spotify
+        const u = await fetchCurrentUser();
+        setUser(u);
+        setAuth('ready');
+
+        const saved = localStorage.getItem(selectionKey(u.id));
+        if (saved) {
+          const { target, checks } = JSON.parse(saved) as { target?: string; checks?: string[] };
+          setTargetId(target);
+          setCheckIds(new Set(checks ?? []));
+          if (target) setStep(1);
         }
-      }
-    }
 
-    setStatusMessage("Results:")
-    setResults(results);
-  }
+        // Show the cached list instantly, then refresh it in the background.
+        const cached = await getCachedPlaylists(u.id);
+        if (cached) setPlaylists(cached);
+        await refreshPlaylists(u);
+      } catch (e) {
+        getSdk().logOut();
+        setAuthError(errorMessage(e));
+        setAuth('anonymous');
+      }
+    })();
+  }, [refreshPlaylists]);
+
+  useEffect(() => {
+    if (!user) return;
+    localStorage.setItem(selectionKey(user.id), JSON.stringify({ target: targetId, checks: Array.from(checkIds) }));
+  }, [user, targetId, checkIds]);
+
+  const runComparison = async () => {
+    if (!target || checks.length === 0) return;
+    setStep(2);
+    const all = [target, ...checks];
+    let done = 0;
+    let fromCache = 0;
+    let tracksLoaded = 0;
+    setRun({ status: 'loading', done, total: all.length, fromCache, current: target.name, tracksLoaded });
+
+    const unavailable: PlaylistSummary[] = [];
+    try {
+      const loaded = await Promise.all(all.map(async (playlist, index) => {
+        let counted = 0;
+        try {
+          const { tracks, source } = await getPlaylistTracks(playlist, loaded => {
+            tracksLoaded += loaded - counted;
+            counted = loaded;
+            setRun(r => (r.status === 'loading' ? { ...r, tracksLoaded, current: playlist.name } : r));
+          });
+          if (source === 'cache') {
+            fromCache++;
+            tracksLoaded += tracks.length;
+          }
+          return { playlist, tracks };
+        } catch (e) {
+          if (index === 0) throw e; // the target itself must load
+          unavailable.push(playlist);
+          return null;
+        } finally {
+          done++;
+          setRun(r => (r.status === 'loading' ? { ...r, done, fromCache, tracksLoaded } : r));
+        }
+      }));
+      const [targetData, ...rest] = loaded;
+      setRun({
+        status: 'done',
+        target: targetData!,
+        others: rest.filter((x): x is PlaylistWithTracks => x !== null),
+        unavailable,
+      });
+    } catch (e) {
+      setRun({ status: 'error', message: `Couldn't load "${target.name}": ${errorMessage(e)}` });
+    }
+  };
+
+  const logOut = async () => {
+    setMenuAnchor(null);
+    if (user) localStorage.removeItem(selectionKey(user.id));
+    getSdk().logOut();
+    await clearCache();
+    window.location.reload();
+  };
+
+  const resetCache = async () => {
+    setMenuAnchor(null);
+    await clearCache();
+    if (user) await refreshPlaylists(user);
+  };
 
   return (
-    <main className={styles.main}>
-      <div className={styles.description}>
-        <p>
-          Hello {user?.display_name}!
-        </p>
-      </div>
+    <Box sx={{ minHeight: '100vh', display: 'flex', flexDirection: 'column' }}>
+      <AppBar position="sticky" elevation={0} sx={{ bgcolor: '#000', borderBottom: '1px solid #282828' }}>
+        <Toolbar sx={{ gap: 2 }}>
+          <Typography variant="h6" component="div" sx={{ fontWeight: 800, flexGrow: 1 }} noWrap>
+            I&apos;m Not Like Other Playlists!
+          </Typography>
+          {user && (
+            <>
+              <IconButton onClick={e => setMenuAnchor(e.currentTarget)} aria-label="Account menu" sx={{ p: 0.5 }}>
+                <Avatar src={user.imageUrl} alt={user.displayName} sx={{ width: 32, height: 32 }}>
+                  {user.displayName[0]?.toUpperCase()}
+                </Avatar>
+              </IconButton>
+              <Menu anchorEl={menuAnchor} open={!!menuAnchor} onClose={() => setMenuAnchor(null)}>
+                <MenuItem disabled>Logged in as {user.displayName}</MenuItem>
+                <MenuItem component="a" href={user.url} target="_blank" rel="noopener noreferrer">
+                  Open profile on Spotify
+                </MenuItem>
+                <MenuItem onClick={resetCache}>Clear cached playlists</MenuItem>
+                <MenuItem onClick={logOut}>Log out</MenuItem>
+              </Menu>
+            </>
+          )}
+        </Toolbar>
+      </AppBar>
 
+      {auth === 'checking' && (
+        <Box sx={{ display: 'flex', justifyContent: 'center', py: 16 }}><CircularProgress /></Box>
+      )}
 
-      <div className={styles.grid}>
-        <h2
-          className={styles.card + " " + (phase === "target" ? styles.selected_phase : "")}
-          onClick={() => setPhase("target")}
-        >
-          Select Target <span>-&gt;</span>
-        </h2>
+      {auth === 'anonymous' && <LoginScreen error={authError} />}
 
-        <h2
-          className={styles.card + " " + (phase === "check" ? styles.selected_phase : "")}
-          onClick={() => setPhase("check")}
-        >
-          Select Playlists to Check <span>-&gt;</span>
-        </h2>
+      {auth === 'ready' && (
+        <Container maxWidth="lg" sx={{ py: 3 }}>
+          <Stepper nonLinear activeStep={step} sx={{ mb: 3 }}>
+            <Step completed={!!target}>
+              <StepButton onClick={() => setStep(0)} optional={target && <Typography variant="caption" noWrap>{target.name}</Typography>}>
+                Choose a playlist
+              </StepButton>
+            </Step>
+            <Step completed={checks.length > 0}>
+              <StepButton onClick={() => target && setStep(1)} disabled={!target}
+                optional={checks.length > 0 && <Typography variant="caption">{checks.length} selected</Typography>}>
+                Compare against
+              </StepButton>
+            </Step>
+            <Step>
+              <StepButton onClick={runComparison} disabled={!target || checks.length === 0}>
+                Results
+              </StepButton>
+            </Step>
+          </Stepper>
 
-        <h2
-          className={styles.card + " " + (phase === "run" ? styles.selected_phase : "")}
-          onClick={comparePlaylists}
-        >
-          Run <span>-&gt;</span>
-        </h2>
-      </div>
+          {loadError && <Alert severity="error" sx={{ mb: 2 }}>{loadError}</Alert>}
+          {refreshing && <LinearProgress sx={{ mb: 2 }} />}
 
-      <div className={styles.searchContainer}>
-        <div>Search: <input type="text" value={filterText} onChange={(e => setFilterText(e.target.value))} /></div>
-        <button onClick={() => {
-          setTargetPlaylist(undefined);
-          setPlaylistsToCheck([]);
-          setPhase("target");
-        }}>Reset All Selections</button>
-      </div>
-
-      <div className={styles.center} id={styles.playlists}>
-        {filteredPlaylists
-          .sort((a, b) => (a.name.toLowerCase() > b.name.toLowerCase()) ? 1 : ((b.name.toLowerCase() > a.name.toLowerCase()) ? -1 : 0))
-          .map(playlist => (
-            <div key={playlist.id} onClick={() => handlePlaylistClick(playlist)}
-              className={(targetPlaylist?.id === playlist.id ? styles.target : "") + " " + (playlistsToCheck.some(p => p.id === playlist.id) ? styles.check : "")}>
-              <Image
-                className={styles.logo}
-                src={playlist.images[0].url}
-                alt={`${playlist.name} cover image`}
-                width={300}
-                height={300}
-                priority
+          {step === 0 && (
+            <>
+              <Typography variant="h5" sx={{ fontWeight: 800, mb: 2 }}>Which playlist should be unique?</Typography>
+              <PlaylistPicker
+                playlists={playlists}
+                currentUserId={user?.id}
+                isSelected={p => p.id === targetId}
+                onToggle={p => {
+                  setTargetId(p.id);
+                  setStep(1);
+                  window.scrollTo({ top: 0 });
+                }}
+                toolbar={() => (
+                  <Button startIcon={<RefreshIcon />} onClick={() => user && refreshPlaylists(user)} disabled={refreshing}>
+                    Refresh
+                  </Button>
+                )}
               />
-              <p>{playlist.name}</p>
-            </div>
-          ))}
-      </div>
+            </>
+          )}
 
-      <ResultModal
-        show={showModal}
-      >
-        <div className={styles.modalHeader}>
-          <h1>{statusMessage}</h1>
-          <button onClick={() => {
-            setShowModal(false);
-            setPhase("check");
-            setResultToInspect(undefined);
-          }}>Close</button>
-        </div>
+          {step === 1 && target && (
+            <>
+              <Typography variant="h5" sx={{ fontWeight: 800, mb: 2 }}>
+                Compare &ldquo;{target.name}&rdquo; against&hellip;
+              </Typography>
+              <PlaylistPicker
+                playlists={playlists}
+                currentUserId={user?.id}
+                isSelected={p => checkIds.has(p.id) && p.id !== targetId}
+                isDisabled={p => p.id === targetId}
+                onToggle={p => setCheckIds(prev => {
+                  const next = new Set(prev);
+                  if (next.has(p.id)) next.delete(p.id);
+                  else next.add(p.id);
+                  return next;
+                })}
+                toolbar={visible => (
+                  <Stack direction="row" spacing={1}>
+                    <Button onClick={() => setCheckIds(prev => new Set([...Array.from(prev), ...visible.map(p => p.id)]))}>
+                      Select all{visible.length !== playlists.length ? ' shown' : ''}
+                    </Button>
+                    <Button onClick={() => setCheckIds(new Set())} disabled={checkIds.size === 0}>Clear</Button>
+                  </Stack>
+                )}
+              />
+              <Paper
+                elevation={8}
+                sx={{
+                  position: 'sticky', bottom: 16, mt: 3, p: 1.5, pl: 2.5, display: 'flex', alignItems: 'center', gap: 2,
+                }}
+              >
+                <Typography sx={{ flexGrow: 1 }}>
+                  {checks.length === 0
+                    ? 'Select the playlists to compare against.'
+                    : `${checks.length} playlist${checks.length === 1 ? '' : 's'} selected`}
+                </Typography>
+                <Button variant="contained" color="secondary" disabled={checks.length === 0} onClick={runComparison}>
+                  Find duplicates
+                </Button>
+              </Paper>
+            </>
+          )}
 
-        {phase === "run" && (
-          <div className={styles.resultsContainer}>
-            <div>
-              {Object.values(results).map(result => {
-                const track = result!.track.track as Track;
+          {step === 2 && (
+            <>
+              {run.status === 'loading' && (
+                <Paper variant="outlined" sx={{ p: 3 }}>
+                  <Typography variant="h6" sx={{ mb: 1 }}>
+                    Loading playlists… {run.done} / {run.total}
+                  </Typography>
+                  <LinearProgress variant="determinate" value={(run.done / run.total) * 100} sx={{ mb: 1.5 }} />
+                  <Typography variant="body2" color="text.secondary" noWrap>
+                    {run.tracksLoaded.toLocaleString()} tracks loaded
+                    {run.fromCache > 0 && ` · ${run.fromCache} unchanged playlist${run.fromCache === 1 ? '' : 's'} from cache`}
+                    {' · '}{run.current}
+                  </Typography>
+                </Paper>
+              )}
+              {run.status === 'error' && (
+                <Alert severity="error" action={<Button color="inherit" onClick={runComparison}>Retry</Button>}>
+                  {run.message}
+                </Alert>
+              )}
+              {run.status === 'done' && (
+                <Results target={run.target} others={run.others} unavailable={run.unavailable} />
+              )}
+            </>
+          )}
+        </Container>
+      )}
 
-                return (
-                  <div key={track.id} className={styles.resultTrack
-                    + " " + (result!.playlists.length > 1 ? styles.duped : "")
-                    + " " + (resultToInspect?.track.track.id === track.id ? styles.trackToInspect : "")}
-                    onClick={() => setResultToInspect(result)}>
-                    <Image
-                      className={styles.logo}
-                      src={track.album.images[0].url}
-                      alt={`${track.album.name} cover image`}
-                      width={64}
-                      height={64}
-                      priority
-                    />
-                    {track.name}
-                  </div>
-                )
-              })}
-            </div>
-            <div>
-              {resultToInspect && resultToInspect.playlists.map(playlist => (
-                <a key={playlist.id}
-                  href={playlist.external_urls.spotify}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                >
-                  <div className={styles.resultTrack}>
-                    <Image
-                      className={styles.logo}
-                      src={playlist.images[0].url}
-                      alt={`${playlist.name} cover image`}
-                      width={64}
-                      height={64}
-                      priority
-                    />
-                    {playlist.name}
-                  </div>
-                </a>
-              ))}
-            </div>
-          </div>
-        )}
-
-      </ResultModal>
-    </main>
-  )
+      <Footer />
+    </Box>
+  );
 }
