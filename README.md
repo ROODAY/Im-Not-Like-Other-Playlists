@@ -7,6 +7,7 @@
 **Find out which songs in a Spotify playlist are already in your other playlists.**
 
 [![Deploy](https://github.com/ROODAY/Im-Not-Like-Other-Playlists/actions/workflows/nextjs.yml/badge.svg)](https://github.com/ROODAY/Im-Not-Like-Other-Playlists/actions/workflows/nextjs.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 [**Open the app →**](https://rooday.com/Im-Not-Like-Other-Playlists/)
 
@@ -113,3 +114,8 @@ first to talk it through. Before opening a PR, make sure `npm run build` passes.
 Playlist, track and artwork data come from Spotify via the
 [Spotify Web API](https://developer.spotify.com/documentation/web-api). This project is not
 affiliated with, sponsored by or endorsed by Spotify. Spotify is a trademark of Spotify AB.
+
+## License
+
+[MIT](LICENSE) © Rudhra Raveendran. The Spotify logo and all Spotify content are not covered by this
+license and remain the property of Spotify AB.
